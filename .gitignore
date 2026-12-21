@@ -1,0 +1,8 @@
+.pio/
+.vscode/
+__pycache__/
+*.pyc
+/out/
+/dist/
+*.bin
+!data/cert/x509_crt_bundle.bin
