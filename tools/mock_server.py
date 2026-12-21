@@ -11,6 +11,10 @@ standing in for the signed-in user and for trouble on the wire (POST, JSON):
     /mock/fail {"route": "raster", "status": 503, "count": 2, "after": 0}
     /mock/log {}                every device request so far
 
+A failure from /mock/fail carries Retry-After only when it is a 429, like the
+real server's. tools/contract.py checks that this mock answers as that server
+does (`tools/live_e2e.py` runs the same table against the real one).
+
 To point real hardware at it: --host 0.0.0.0 --public-url http://<pc-ip>:18090
 """
 import argparse
@@ -24,6 +28,25 @@ from urllib.parse import parse_qs, urlparse
 
 BASE = "/api/card-displays/device"
 ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+
+class Refuse(Exception):
+    """An error answer: status, message."""
+
+
+def whole_number(q, name, default):
+    """A query parameter the server reads as an unsigned integer."""
+    v = q.get(name, default)
+    if not str(v).isdecimal():
+        raise Refuse(400, "invalid query parameters")
+    return int(v)
+
+
+def text(body, name, limit):
+    """An optional string field: 422 for another type or too many characters."""
+    v = body.get(name)
+    if v is not None and (not isinstance(v, str) or len(v) > limit):
+        raise Refuse(422, f"bad {name}")
 
 
 def pixel(card, x, y, w, h):
@@ -58,7 +81,7 @@ class State:
     def __init__(self, args):
         self.args = args
         self.cv = threading.Condition()
-        self.pairing = None
+        self.pairings = []  # oldest first; several may be open
         self.token = None
         self.card = None
         self.rev = 0
@@ -70,8 +93,8 @@ class State:
         return hashlib.sha256(repr((self.token, self.rev, self.card, self.panel)).encode()).hexdigest()[:16]
 
     def approve(self):
-        if self.pairing:
-            self.pairing["approved"] = True
+        if self.pairings:
+            self.pairings[-1]["approved"] = True
 
 
 def make_handler(st):
@@ -84,8 +107,10 @@ def make_handler(st):
         def reply(self, status, body=None, raw=None, headers=()):
             data = raw if raw is not None else b"" if body is None else json.dumps(body).encode()
             self.send_response(status)
-            self.send_header("Content-Type", "application/octet-stream" if raw is not None else "application/json")
-            self.send_header("Content-Length", str(len(data)))
+            if raw is not None or body is not None:
+                self.send_header("Content-Type", "application/octet-stream" if raw is not None else "application/json")
+            if status != 204:
+                self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
             for k, v in headers:
                 self.send_header(k, v)
@@ -93,95 +118,126 @@ def make_handler(st):
             self.wfile.write(data)
 
         def json_body(self):
-            n = int(self.headers.get("Content-Length") or 0)
-            return json.loads(self.rfile.read(n) or b"{}")
+            """The body's object. Called by a route after its bearer check, as
+            the server does: 415, 400, then 422."""
+            if self.headers.get("Content-Type", "").split(";")[0] != "application/json":
+                raise Refuse(415, "Content-Type must be application/json")
+            try:
+                body = json.loads(self.raw if len(self.raw) <= 4096 else "")
+            except ValueError:
+                raise Refuse(400, "request body is not valid JSON")
+            if not isinstance(body, dict):
+                raise Refuse(422, "request body does not match the expected schema")
+            return body
 
         def do_GET(self):
-            self.route("GET", {})
+            self.answer("GET")
 
         def do_POST(self):
-            self.route("POST", self.json_body())
+            self.answer("POST")
 
-        def route(self, method, body):
+        def answer(self, method):
+            self.raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            try:
+                self.route(method)
+            except Refuse as e:
+                self.reply(e.args[0], {"error": e.args[1]})
+
+        def route(self, method):
             u = urlparse(self.path)
-            q = {k: v[0] for k, v in parse_qs(u.query).items()}
+            q = {k: v[0] for k, v in parse_qs(u.query, keep_blank_values=True).items()}
             with st.cv:
                 if u.path.startswith("/mock/"):
-                    return self.mock(u.path[6:], body)
-                if not u.path.startswith(BASE):
-                    return self.reply(404, {"error": "not found"})
-                p = u.path[len(BASE):]
-                name = p.rsplit("/", 1)[-1]
-                st.log.append({"method": method, "path": p, "query": u.query, "body": body})
+                    return self.mock(u.path[6:], json.loads(self.raw or b"{}"))
+                p = u.path[len(BASE):] if u.path.startswith(BASE) else ""
+                part = p.split("/")
+                name = part[-1]
+                framed = len(part) == 4 and part[1] == "frames"
+                want = {"/pair": "POST", "/token": "POST", "/state": "GET"}.get(p) or (
+                    {"raster": "GET", "ack": "POST"}.get(name) if framed else None)
+                if want is None:
+                    return self.reply(404)
+                if method != want:
+                    return self.reply(405, headers=[("Allow", want)])
+                st.log.append({"method": method, "path": p, "query": u.query, "body": self.raw.decode("utf-8", "replace")})
                 f = st.fails.get(name)
                 if f and f["after"] > 0:
                     f["after"] -= 1
                 elif f and f["count"] > 0:
                     f["count"] -= 1
-                    return self.reply(f["status"], {"error": "mock failure"}, headers=[("Retry-After", "1")])
+                    return self.reply(f["status"], {"error": "mock failure"},
+                                      headers=[("Retry-After", "1")] if f["status"] == 429 else [])
                 if p == "/pair":
-                    return self.pair(body)
+                    return self.pair(self.json_body())
                 if p == "/token":
-                    return self.token(body)
+                    return self.token(self.json_body())
                 if st.token is None or self.headers.get("Authorization") != "Bearer " + st.token:
-                    return self.reply(401, {"error": "unauthorized"})
+                    raise Refuse(401, "invalid or revoked device token")
                 if p == "/state":
                     return self.state(q)
-                part = p.split("/")
-                if len(part) == 4 and part[1] == "frames" and part[3] == "raster":
+                if name == "raster":
                     return self.raster(part[2], q)
-                if len(part) == 4 and part[1] == "frames" and part[3] == "ack":
-                    if body.get("status") not in ("shown", "failed") or len(body.get("detail") or "") > 200:
-                        return self.reply(422, {"error": "bad ack"})
-                    st.acks.append({"version": part[2], **body, "current": part[2] == st.version()})
-                    return self.reply(204)
-                return self.reply(404, {"error": "not found"})
+                return self.ack(part[2], self.json_body())
+
+        def ack(self, version, body):
+            if body.get("status") not in ("shown", "failed"):
+                raise Refuse(422, "request body does not match the expected schema")
+            text(body, "detail", 200)
+            st.acks.append({"version": version, **body, "current": version == st.version()})
+            self.reply(204)
 
         def pair(self, body):
+            text(body, "model", 40)
+            text(body, "firmware", 40)
             code = "".join(secrets.choice(ALPHABET) for _ in range(8))
             code = code[:4] + "-" + code[4:]
-            st.pairing = {"secret": secrets.token_hex(32), "approved": False}
+            st.pairings.append({"secret": secrets.token_hex(32), "approved": False})
             if st.args.auto_approve is not None:
                 threading.Timer(st.args.auto_approve, st.approve).start()
-            self.reply(200, {"device_secret": st.pairing["secret"], "user_code": code,
+            self.reply(200, {"device_secret": st.pairings[-1]["secret"], "user_code": code,
                              "verification_url": f"{st.args.public_url}/card-displays/pair?code={code}",
                              "expires_in": 600, "interval": st.args.interval})
 
         def token(self, body):
-            if not st.pairing or body.get("device_secret") != st.pairing["secret"]:
-                return self.reply(401, {"error": "unknown pairing"})
-            if not st.pairing["approved"]:
+            if not isinstance(body.get("device_secret"), str):
+                raise Refuse(422, "request body does not match the expected schema")
+            pairing = next((p for p in st.pairings if p["secret"] == body["device_secret"]), None)
+            if pairing is None:
+                raise Refuse(401, "unknown pairing")
+            if not pairing["approved"]:
                 return self.reply(200, {"status": "pending"})
-            st.pairing, st.token = None, "tcge_" + secrets.token_hex(32)
+            st.pairings.remove(pairing)
+            st.token = "tcge_" + secrets.token_hex(32)
             self.reply(200, {"status": "approved", "token": st.token, "device_id": 12, "name": "Desk display"})
 
         def state(self, q):
+            wait = whole_number(q, "wait", 0)
             try:
                 panel = tuple(int(q[k]) for k in ("width", "height", "bits")) + (int(q.get("rotation", 0)),)
             except (KeyError, ValueError):
-                return self.reply(422, {"error": "bad panel"})
+                raise Refuse(422, "bad panel")
             w, h, bits, rot = panel
-            if not (64 <= w <= 1600 and 64 <= h <= 1600 and w * h <= 1000000 and bits in (1, 2) and rot % 90 == 0):
-                return self.reply(422, {"error": "bad panel"})
+            if not (64 <= w <= 1600 and 64 <= h <= 1600 and w * h <= 1000000 and bits in (1, 2) and rot in (0, 90, 180, 270)):
+                raise Refuse(422, "bad panel")
             st.panel = panel
-            end = time.monotonic() + min(25, max(0, int(q.get("wait", 0))))
+            end = time.monotonic() + min(25, wait)
             token = st.token
             while q.get("have") == st.version() and time.monotonic() < end:
                 st.cv.wait(end - time.monotonic())
             if st.token != token:
-                return self.reply(401, {"error": "unauthorized"})
+                raise Refuse(401, "invalid or revoked device token")
             frame = None if st.card is None else {
                 "width": w, "height": h, "bits": bits, "size": (w * bits + 7) // 8 * h}
             self.reply(200, {"version": st.version(), "frame": frame, "next_check_seconds": 900})
 
         def raster(self, version, q):
+            off, lim = whole_number(q, "offset", 0), min(16384, whole_number(q, "limit", 16384))
             if version != st.version() or st.card is None:
-                return self.reply(404, {"error": "not the current version"})
+                raise Refuse(404, "frame not found")
             key = (st.card, st.panel)
             data = st.cache.setdefault(key, None) or raster(st.card, *st.panel)
             st.cache[key] = data
             if "offset" in q or "limit" in q:
-                off, lim = int(q.get("offset", 0)), min(16384, int(q.get("limit", 16384)))
                 if off >= len(data):
                     return self.reply(416, {"error": "past the end"}, headers=[("Content-Range", f"bytes */{len(data)}")])
                 data = data[off:off + lim]
@@ -190,6 +246,8 @@ def make_handler(st):
         def mock(self, what, body):
             if what == "approve":
                 st.approve()
+            elif what == "card" and body.get("id") is None and st.card is None:
+                pass  # clearing an empty display changes nothing
             elif what == "card":
                 st.card, st.rev = body.get("id"), st.rev + 1
             elif what == "revoke":

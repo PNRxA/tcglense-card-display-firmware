@@ -14,6 +14,7 @@ import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
+import contract  # noqa: E402
 import mock_server  # noqa: E402
 
 SIM = os.path.join(ROOT, ".pio", "sim", "cardsim")
@@ -104,6 +105,14 @@ class EndToEnd(unittest.TestCase):
                 break
         self.assertLess(time.monotonic() - t0, 3)
         self.assertIn("SLEEP seconds=900", p.communicate(timeout=30)[0])
+
+    def test_mock_answers_like_the_server(self):
+        srv, url = mock_server.serve(["--port", "0"])
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        self.url = url
+        contract.check(url, lambda code: self.mock("approve"), lambda card: self.mock("card", id=card))
 
     def test_other_panels(self):
         self.wake("cold", awake=1500)
