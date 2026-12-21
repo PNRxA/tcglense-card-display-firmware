@@ -1,0 +1,58 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true  # not recursive: see THIRD_PARTY_NOTICES.md
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # espressif32@8.0.0 pulls several GB of toolchains on a cold cache.
+      - name: Cache PlatformIO
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio
+            ~/.cache/pip
+          key: pio-${{ runner.os }}-${{ hashFiles('platformio.ini') }}
+
+      - name: Install PlatformIO
+        run: pip install platformio==6.2.0
+
+      - name: Generated files are up to date
+        run: |
+          python3 scripts/gen_crt_bundle.py --check
+          python3 scripts/gen_font.py | diff -u lib/tcge_core/src/font5x8.h -
+
+      - name: Host unit tests (lib/tcge_core)
+        run: pio test -e native
+
+      - name: Simulator vs mock server (end to end)
+        run: python3 -m unittest tools/test_tools.py -v
+
+      - name: Build firmware (every model)
+        run: |
+          for env in x4pro x4 x3 x4classic; do pio run -e "$env" -t merged; done
+          pio run -e x4pro-gray
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          include-hidden-files: true  # .pio
+          path: |
+            .pio/build/*/firmware.bin
+            .pio/build/*/firmware-merged.bin
+            .pio/build/*/flash_args.json
