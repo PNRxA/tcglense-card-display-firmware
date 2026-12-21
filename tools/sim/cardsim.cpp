@@ -3,6 +3,7 @@
 //
 //   cardsim --server http://127.0.0.1:18090 --state d.state --wake cold|button|timer
 //           [--panel WxHxBITSxROT] [--awake-ms N] [--battery N] [--glass out.png]
+//           [--model NAME]
 //   cardsim --screens DIR        render every status screen to PNG and exit
 //
 // The glass, the token and what survives deep sleep live in the state file and
@@ -142,6 +143,7 @@ int main(int argc, char** argv) {
     if (k == "--server") server = v;
     else if (k == "--state") st.path = v;
     else if (k == "--wake") wake = v;
+    else if (k == "--model") cfg.model = v;
     else if (k == "--glass") glass = v;
     else if (k == "--battery") battery = atoi(v.c_str());
     else if (k == "--awake-ms") cfg.awakeWindowMs = (uint32_t)atol(v.c_str());

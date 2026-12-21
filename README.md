@@ -8,8 +8,8 @@ keeps its image without power, so the device sleeps nearly all the time.
 
 > [!WARNING]
 > **This firmware has never run on real hardware.** It compiles for every model
-> below, its logic is covered by host-side tests, and the protocol has been run
-> end to end against a mock server. Everything that touches the hardware is
+> below, its logic is covered by host-side tests, and a simulator built from the
+> same logic has been run end to end against a real TCGLense server. Everything that touches the hardware is
 > unverified: see [Untested on real hardware](#untested-on-real-hardware).
 
 > [!CAUTION]
@@ -169,8 +169,10 @@ The panel is a landscape scan held in portrait, hence `rotation=270`. Models:
   copy (the C3 has no room). That is safe because the glass doesn't change
   until a refresh, and a refresh needs every byte. A frame whose size doesn't
   match the panel is refused before downloading and acknowledged as `failed`.
-- A `401` on a token route wipes the token. A `404` on the raster asks for the
-  state again. A `503` keeps the image and is not reported as a failure.
+- A `401` on the state, raster or ack wipes the token. A `404` on the raster asks
+  for the state again. A `503` keeps the image and is not reported as a failure:
+  a timed wake makes three attempts a few seconds apart, then leaves it to the
+  next wake.
 - **HTTPS is verified** against an embedded Mozilla CA bundle; there is no
   insecure mode. Certificate *dates* are not checked (ESP-IDF's default, and the
   device has no trusted clock). A plain `http://` server is accepted for a LAN:
@@ -184,6 +186,7 @@ The panel is a landscape scan held in portrait, hence `rotation=270`. Models:
 |---|---|
 | Protocol, URLs, state machine, wake policy, backoff, raster receiver (1 and 2 bit), rotation, screens | `pio test -e native` |
 | Pairing, download, ack, long poll, `503`, clear, unpair over real HTTP | `python3 -m unittest tools/test_tools.py -v` (simulator and mock server) |
+| The same against the real TCGLense API, for each model's panel, with real card pictures: what is on the simulated glass equals the server's own preview, pixel by pixel | `tools/live_e2e.py`, by hand, December 2026, plain `http://` ([below](#against-a-real-tcglense-server)); not in CI |
 | Every model compiles | `pio run` |
 
 **Read in source, never tried by us.** Pins, panel controllers, buttons and
@@ -204,7 +207,8 @@ on hardware". The rotation is worked out from CrossPoint's drawing code.
 - the battery percentage;
 - grey levels (`x4pro-gray`);
 - that the X4 Pro's front light and touch controller really stay off;
-- a TLS connection, and enough memory for one next to the frame buffer on the
+- the HTTP client in `src/` (the simulator has its own, and opens a connection
+  per request where the firmware reuses one), a TLS connection, and enough memory for one next to the frame buffer on the
   C3; the setup portal on iOS and Android.
 
 ### First power-on
@@ -233,8 +237,26 @@ python3 tools/mock_server.py --port 18090 --auto-approve 3
 .pio/sim/cardsim --screens out/      # the status screens
 ```
 
-`cardsim` runs one wake of the same core and also works against a real TCGLense
-server over `http://`.
+`cardsim` runs one wake of the same core, over `http://` only.
+
+### Against a real TCGLense server
+
+`tools/live_e2e.py` plays the signed-in user (pair, send, clear, unpair) while
+`cardsim` plays the display, and checks the server's own view after each step.
+It needs a throwaway seeded database, because it gives some of the seeded cards
+a Scryfall picture, and internet access for the server to fetch those:
+
+```sh
+# in a TCGLense checkout:
+cd api && SEED_DUMMY_DATA=true ALLOW_INSECURE_DEV_SECRET=true CARD_DISPLAYS_ENABLED=true \
+  DATABASE_URL='sqlite:///tmp/cards.db?mode=rwc' PORT=18080 cargo run
+# here, once /api/ready answers 200:
+python3 tools/live_e2e.py --server http://127.0.0.1:18080 --db /tmp/cards.db --keep out/
+```
+
+`tools/contract.py` is the list of requests and expected answers that both this
+script (on the real server) and `test_tools.py` (on the mock) check, so the mock
+stays honest. When the protocol changes, change it there first.
 
 ## Licence
 
