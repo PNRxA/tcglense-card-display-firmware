@@ -1,8 +1,9 @@
 name: release
 
 # Publishing a GitHub release (tag vX.Y.Z) builds the firmware stamped with
-# that version and attaches the binaries to the release. Re-run for an
-# existing release with "Run workflow" and its tag.
+# that version and attaches the binaries, their licence texts and README-FIRST.txt
+# to the release, and puts the flashing warning on top of its description. Re-run
+# for an existing release with "Run workflow" and its tag.
 on:
   release:
     types: [published]
@@ -41,6 +42,16 @@ jobs:
         with:
           submodules: true  # not recursive: see THIRD_PARTY_NOTICES.md
           ref: refs/tags/${{ steps.tag.outputs.tag }}
+
+      # Before anything is attached: no image without the warning next to it.
+      - name: Put the flashing warning on the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body > "$RUNNER_TEMP/body.md"
+          python3 scripts/release_notice.py "$TAG" < "$RUNNER_TEMP/body.md" > "$RUNNER_TEMP/notes.md"
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file "$RUNNER_TEMP/notes.md"
 
       - uses: actions/setup-python@v5
         with:
@@ -84,10 +95,11 @@ jobs:
 
       - name: Package release assets
         env:
+          TAG: ${{ steps.tag.outputs.tag }}
           VERSION: ${{ steps.tag.outputs.version }}
         run: |
           for env in x4pro x4 x3 x4classic; do
-            python3 scripts/package_release.py --version "$VERSION" --env "$env" --out dist
+            python3 scripts/package_release.py --version "$VERSION" --tag "$TAG" --env "$env" --out dist
           done
           (cd dist && sha256sum -c SHA256SUMS)
 

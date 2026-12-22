@@ -48,6 +48,13 @@ jobs:
           for env in x4pro x4 x3 x4classic; do pio run -e "$env" -t merged; done
           pio run -e x4pro-gray
 
+      - name: Package, as a release would
+        run: |
+          for env in x4pro x4 x3 x4classic; do
+            python3 scripts/package_release.py --version 0.0.0-ci --tag main --env "$env" --out dist
+          done
+          (cd dist && sha256sum -c SHA256SUMS)
+
       - uses: actions/upload-artifact@v4
         with:
           name: firmware
@@ -56,3 +63,4 @@ jobs:
             .pio/build/*/firmware.bin
             .pio/build/*/firmware-merged.bin
             .pio/build/*/flash_args.json
+            dist/*.txt

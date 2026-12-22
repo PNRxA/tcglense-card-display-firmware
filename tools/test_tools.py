@@ -16,6 +16,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 import contract  # noqa: E402
 import mock_server  # noqa: E402
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+import package_release  # noqa: E402
+import release_notice  # noqa: E402
 
 SIM = os.path.join(ROOT, ".pio", "sim", "cardsim")
 
@@ -119,6 +122,35 @@ class EndToEnd(unittest.TestCase):
         for i, panel in enumerate(["792x528x1x270", "800x480x2x90", "99x130x2x0"]):
             self.mock("card", id=i + 1)
             self.assertIn("DRAW card", self.wake("timer", panel=panel), panel)
+
+
+class Release(unittest.TestCase):
+    def test_warning_goes_on_top_once(self):
+        once = release_notice.with_notice("## Changes\r\n\r\n- a\n", "v1.2.3")
+        self.assertLess(once.index("never run on real hardware"), once.index("## Changes\n\n- a"))
+        self.assertIn("/blob/v1.2.3/README.md#flashing-safety", once)
+        self.assertIn("Never flash it onto a USB-locked unit", once)
+        self.assertEqual(release_notice.with_notice(once, "v1.2.3"), once)
+        self.assertEqual(release_notice.with_notice("\n", "v1.2.3").count("STOP"), 1)
+        with open(os.path.join(ROOT, "README.md")) as f:
+            self.assertIn("\n## Flashing safety\n", f.read())  # what the link names
+
+    def test_licence_texts(self):
+        # The two libraries are only unpacked by a firmware build.
+        with tempfile.TemporaryDirectory() as d:
+            for lib, name in (("ArduinoJson", "LICENSE.txt"), ("WiFiManager", "LICENSE")):
+                os.mkdir(os.path.join(d, lib))
+                with open(os.path.join(d, lib, name), "w") as f:
+                    f.write(f"Copyright {lib}\n")
+            text = package_release.licenses(d)
+            for want in ("Copyright ArduinoJson", "Copyright WiFiManager", "(c) 2026 FreeInk", "Open X4 E-Paper",
+                         "(c) Project Nayuki", "LESSER GENERAL PUBLIC", "Apache License", "arduino-esp32/tree/3.3.12",
+                         "Swedish Institute", "Jouni Malinen"):
+                self.assertIn(want, text)
+            self.assertNotIn("#pragma once", text)
+            os.remove(os.path.join(d, "WiFiManager", "LICENSE"))
+            with self.assertRaises(FileNotFoundError):
+                package_release.licenses(d)
 
 
 if __name__ == "__main__":

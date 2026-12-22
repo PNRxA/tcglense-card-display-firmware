@@ -107,11 +107,42 @@ pio device monitor                   # the log, 115200 baud
 A cold build downloads several GB of toolchains. `-t merged` also writes
 `firmware-merged.bin`, one image for offset `0x0` (it erases the saved Wi-Fi and
 pairing; `-t upload` keeps them). **Flash the build for your exact model.** The
-C3 builds check whether they run on an X3 or an X4 and refuse to drive the wrong
-panel; nothing tells an X4 Pro from an X4 Classic.
+C3 builds look for the X3's own chips to tell an X3 from an X4. On the wrong one
+they never touch the panel: they say so in the log for a minute and go back to
+sleep, on every wake, until you flash the right build. (Only if the probe
+contradicts itself do they carry on.) Nothing tells an X4 Pro from an X4 Classic.
 
 A sleeping device has no USB port. Press the power button and flash while it is
 awake (about two minutes).
+
+### Flashing a release instead
+
+A [release](https://github.com/PNRxA/tcglense-card-display-firmware/releases)
+holds the same images ready-built. **They are as untested as the rest: the
+[Flashing safety](#flashing-safety) steps come first, and a locked unit never gets
+one.** Per model (`x4pro`, `x4`, `x3`, `x4classic`),
+`tcglense-card-display-<version>-<model>-…`:
+
+| File | Offset | |
+|---|---|---|
+| `…-full.bin` | `0x0` | everything below in one image; for the first time |
+| `…-app.bin` | `0x10000` | the firmware alone: updates this firmware and keeps the Wi-Fi and pairing |
+| `…-bootloader.bin`, `…-partitions.bin`, `…-boot_app0.bin` | `0x0`, `0x8000`, `0xe000` | the other parts, separately |
+
+Also there: `README-FIRST.txt` (the warning), `…-LICENSES.txt` and `SHA256SUMS`.
+Download the files you want and `SHA256SUMS`, then:
+
+```sh
+sha256sum --ignore-missing -c SHA256SUMS
+# X4 Pro, X4 Classic: --chip esp32s3      X4, X3: --chip esp32c3
+esptool.py --chip esp32s3 --port /dev/ttyACM0 --baud 921600 write_flash \
+  0x0 tcglense-card-display-0.1.0-x4pro-full.bin
+# later, to update:
+esptool.py --chip esp32s3 --port /dev/ttyACM0 --baud 921600 write_flash \
+  0x10000 tcglense-card-display-0.1.0-x4pro-app.bin
+```
+
+### Build flags
 
 Build flags (`platformio.ini`): `TCGE_DEFAULT_SERVER`, `TCGE_PANEL_ROTATION`
 (90 if everything is upside down), `TCGE_PANEL_BITS`, `TCGE_AWAKE_WINDOW_S`.
@@ -123,6 +154,7 @@ Build flags (`platformio.ini`): `TCGE_DEFAULT_SERVER`, `TCGE_PANEL_ROTATION`
    and shows its random password and a QR code to join. A page opens (or browse
    to `http://192.168.4.1`): choose your Wi-Fi, check the **TCGLense server
    URL**, save. To change either later, hold a button for 5 seconds while awake.
+   The page can't update the firmware or erase the device.
 2. **Pairing.** The display shows a code and a QR code. Scan it, or type the
    code on your server's `/card-displays/pair` page, name the display, approve.
    Without a press for a while the code expires and the display goes to sleep;
@@ -184,7 +216,7 @@ The panel is a landscape scan held in portrait, hence `rotation=270`. Models:
 
 | What | How |
 |---|---|
-| Protocol, URLs, state machine, wake policy, backoff, raster receiver (1 and 2 bit), rotation, screens | `pio test -e native` |
+| Protocol, URLs, state machine, wake policy, backoff, raster receiver (1 and 2 bit), rotation, screens, where an HTTP body ends and how long to wait for it | `pio test -e native` |
 | Pairing, download, ack, long poll, `503`, clear, unpair over real HTTP | `python3 -m unittest tools/test_tools.py -v` (simulator and mock server) |
 | The same against the real TCGLense API, for each model's panel, with real card pictures: what is on the simulated glass equals the server's own preview, pixel by pixel | `tools/live_e2e.py`, by hand, December 2026, plain `http://` ([below](#against-a-real-tcglense-server)); not in CI |
 | Every model compiles | `pio run` |
@@ -207,9 +239,13 @@ on hardware". The rotation is worked out from CrossPoint's drawing code.
 - the battery percentage;
 - grey levels (`x4pro-gray`);
 - that the X4 Pro's front light and touch controller really stay off;
+- telling an X3 from an X4;
 - the HTTP client in `src/` (the simulator has its own, and opens a connection
-  per request where the firmware reuses one), a TLS connection, and enough memory for one next to the frame buffer on the
-  C3; the setup portal on iOS and Android.
+  per request where the firmware reuses one; only the reading of a response body
+  is shared), a TLS connection, and enough memory for one next to the frame
+  buffer on the C3;
+- the setup portal on iOS and Android, and that it really refuses its update and
+  erase routes.
 
 ### First power-on
 
