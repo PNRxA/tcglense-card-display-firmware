@@ -28,7 +28,7 @@ struct HttpRequest {
 
 struct HttpResponse {
   int status = 0;              // HTTP status, or <= 0 for a transport error/timeout
-  std::string body;            // small JSON bodies only; empty when a sink took it
+  std::string body;            // small JSON bodies only; empty if a sink took it or it was cut off
   uint32_t retryAfterSec = 0;  // Retry-After on a 429/503 (0 = absent)
   std::string error;           // transport error text
 };
@@ -36,7 +36,8 @@ struct HttpResponse {
 class Transport {
  public:
   virtual ~Transport() = default;
-  // Blocking; `timeoutMs` bounds each wait for data.
+  // Blocking; `timeoutMs` bounds the wait for the response headers. The body has
+  // a limit of its own (see readBody).
   virtual HttpResponse send(const HttpRequest& req, uint32_t timeoutMs) = 0;
 };
 

@@ -21,7 +21,6 @@ class HttpsTransport : public Transport {
 
  private:
   WiFiClient& client();
-  bool stream(BodySink& sink, int size, uint32_t timeoutMs);
   std::string base_;
   bool https_ = true;
   bool bundleSet_ = false;

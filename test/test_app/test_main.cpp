@@ -446,6 +446,79 @@ void test_long_press_mid_download_opens_setup() {
   TEST_ASSERT_TRUE(r.app->fetching());
 }
 
+void test_leaving_the_portal_brings_the_pairing_code_back() {
+  Rig r(false, WakeCause::Button);
+  r.up();
+  r.answer("/pair", resp(200, pairJson()));
+  r.draw();
+  r.app->onLongPress(r.t);
+  TEST_ASSERT_TRUE(r.app->takePortalRequest());
+  r.app->setWifi(WifiState::Portal, r.t);
+  r.app->tick(r.t);
+  TEST_ASSERT_TRUE(r.draw().screen.screen == Shown::WifiSetup);
+  r.t += 60000;
+  r.app->setWifi(WifiState::Connecting, r.t);  // "Exit"
+  r.app->tick(r.t);
+  DrawJob j = r.draw();
+  TEST_ASSERT_TRUE(j.screen.screen == Shown::Pairing);
+  TEST_ASSERT_EQUAL_STRING("ABCD-EFGH", j.screen.userCode.c_str());
+  r.up();
+  r.assertAwake();
+  TEST_ASSERT_FALSE(r.app->takeDraw(j));  // once
+  r.answer("/token", resp(200, "{\"status\":\"pending\"}"));
+  // Another server: that code is worthless, so it isn't drawn again.
+  r.app->onLongPress(r.t);
+  r.app->setWifi(WifiState::Portal, r.t);
+  r.app->tick(r.t);
+  r.draw();
+  r.app->setServer("https://other.example");
+  r.up();
+  r.app->tick(r.t);
+  TEST_ASSERT_FALSE(r.app->takeDraw(j));
+  r.answer("/pair", resp(200, pairJson("BCDE-FGHJ")));
+  TEST_ASSERT_EQUAL_STRING("BCDE-FGHJ", r.draw().screen.userCode.c_str());
+}
+
+void test_an_abandoned_pairing_ends_on_the_unpaired_screen() {
+  // The server never answers again, so only the cap ends the pairing.
+  Rig r(false, WakeCause::Button);
+  r.up();
+  r.answer("/pair", resp(200, pairJson()));
+  r.draw();
+  r.t += 899000;
+  r.assertAwake();
+  DrawJob j;
+  TEST_ASSERT_FALSE(r.app->takeDraw(j));
+  r.t += 1000;
+  r.assertAwake();
+  TEST_ASSERT_TRUE(r.draw().screen.screen == Shown::Unpaired);
+  r.assertSleeps(0);  // the code does not come back
+}
+
+void test_a_dead_display_backs_off() {
+  // Nothing to show, and the panel can't even say that.
+  Rig r(true, WakeCause::Button);
+  r.up();
+  int states = 0, acks = 0;
+  uint32_t s = 0;
+  while (!r.sleeps(s)) {
+    DrawJob j;
+    if (r.app->takeDraw(j)) r.app->onDrawn(false, r.t);
+    if (r.next()) {
+      const bool ack = r.q.path.find("/ack") != std::string::npos;
+      (ack ? acks : states)++;
+      r.app->onResponse(ack ? resp(204) : resp(200, nothingJson("v0")), r.t);
+    }
+    r.t += 10;
+    TEST_ASSERT_TRUE(r.t < 200000);
+  }
+  TEST_ASSERT_EQUAL(2, acks);  // one per draw tried
+  TEST_ASSERT_GREATER_THAN(2, states);
+  TEST_ASSERT_LESS_THAN(12, states);  // was thousands
+  TEST_ASSERT_EQUAL(900, s);
+  TEST_ASSERT_EQUAL(1, r.app->retained().failStreak);  // not a good wake
+}
+
 void test_new_server_drops_the_token() {
   Rig r(true, WakeCause::Button, card("aa"));
   r.up();
@@ -492,6 +565,9 @@ int main(int, char**) {
   RUN_TEST(test_cleared_card_and_renamed_nothing);
   RUN_TEST(test_display_failure_is_reported);
   RUN_TEST(test_long_press_mid_download_opens_setup);
+  RUN_TEST(test_leaving_the_portal_brings_the_pairing_code_back);
+  RUN_TEST(test_an_abandoned_pairing_ends_on_the_unpaired_screen);
+  RUN_TEST(test_a_dead_display_backs_off);
   RUN_TEST(test_new_server_drops_the_token);
   RUN_TEST(test_window_closing_mid_download_lets_it_finish);
   return UNITY_END();

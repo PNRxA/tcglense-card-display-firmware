@@ -11,6 +11,7 @@
 #include <cstring>
 
 #include "backoff.h"
+#include "http_body.h"
 #include "url.h"
 
 namespace {
@@ -25,21 +26,29 @@ std::string lower(std::string s) {
   return s;
 }
 
-// Decode a chunked body; false if malformed or incomplete.
-bool dechunk(const std::string& in, std::string& out) {
-  size_t p = 0;
-  out.clear();
-  for (;;) {
-    size_t eol = in.find("\r\n", p);
-    if (eol == std::string::npos) return false;
-    size_t n = strtoul(in.substr(p, eol - p).c_str(), nullptr, 16);
-    p = eol + 2;
-    if (n == 0) return true;
-    if (p + n + 2 > in.size()) return false;
-    out.append(in, p, n);
-    p += n + 2;
-  }
+// Waits up to `ms` for data. > 0 = bytes read, 0 = nothing yet, < 0 = closed.
+int receive(int fd, void* buf, size_t max, int ms) {
+  pollfd p{fd, POLLIN, 0};
+  if (poll(&p, 1, ms) <= 0) return 0;
+  const ssize_t n = recv(fd, buf, max, 0);
+  return n > 0 ? (int)n : -1;
 }
+
+// What came along with the headers, then the socket.
+struct SocketSource : tcge::ByteSource {
+  SocketSource(int f, std::string ahead) : fd(f), early(std::move(ahead)) {}
+  int read(uint8_t* buf, size_t max) override {
+    if (early.empty()) return receive(fd, buf, max, 0);
+    const size_t n = early.size() < max ? early.size() : max;
+    memcpy(buf, early.data(), n);
+    early.erase(0, n);
+    return (int)n;
+  }
+  uint64_t nowMs() override { return (uint64_t)msNow(); }
+  void idle() override { usleep(1000); }
+  int fd;
+  std::string early;
+};
 
 }  // namespace
 
@@ -91,7 +100,7 @@ tcge::HttpResponse PosixTransport::send(const tcge::HttpRequest& req, uint32_t t
   std::string path = prefix_ + tcge::kDeviceApiPath + req.path;
   std::string msg = std::string(req.method) + " " + path + " HTTP/1.1\r\nHost: " + host_ + ":" + port_ +
                     "\r\nUser-Agent: tcglense-card-display-sim/" TCGE_FIRMWARE_VERSION
-                    "\r\nAccept: application/json\r\nConnection: close\r\n";
+                    "\r\nAccept: application/json\r\n";
   if (!req.bearer.empty()) msg += "Authorization: Bearer " + req.bearer + "\r\n";
   if (std::string(req.method) == "POST") {
     msg += "Content-Type: application/json\r\nContent-Length: " + std::to_string(req.body.size()) + "\r\n";
@@ -109,41 +118,31 @@ tcge::HttpResponse PosixTransport::send(const tcge::HttpRequest& req, uint32_t t
     off += (size_t)n;
   }
   std::string in;
-  char buf[8192];
-  for (;;) {
-    int64_t left = deadline - msNow();
-    if (left <= 0) {
-      close(fd);
-      r.status = -2;
-      r.error = "read timeout";
-      return r;
+  size_t hdrEnd;
+  while ((hdrEnd = in.find("\r\n\r\n")) == std::string::npos) {
+    char buf[1024];
+    const int64_t left = deadline - msNow();
+    const int n = left <= 0 || in.size() > 65536 ? 0 : receive(fd, buf, sizeof(buf), (int)left);
+    if (n > 0) {
+      in.append(buf, (size_t)n);
+      continue;
     }
-    pollfd p{fd, POLLIN, 0};
-    int pr = poll(&p, 1, (int)left);
-    if (pr <= 0) continue;
-    ssize_t n = recv(fd, buf, sizeof(buf), 0);
-    if (n < 0) {
-      close(fd);
-      r.status = -1;
-      r.error = "connection reset";
-      return r;
-    }
-    if (n == 0) break;
-    in.append(buf, (size_t)n);
-    if (in.size() > 1024 * 1024) break;
+    close(fd);
+    r.status = n < 0 ? -1 : -2;
+    r.error = n < 0 ? "connection closed" : "read timeout";
+    return r;
   }
-  close(fd);
-  size_t hdrEnd = in.find("\r\n\r\n");
-  if (hdrEnd == std::string::npos || in.compare(0, 5, "HTTP/") != 0) {
+  if (in.compare(0, 5, "HTTP/") != 0) {
+    close(fd);
     r.status = -1;
     r.error = "malformed response";
     return r;
   }
   std::string head = in.substr(0, hdrEnd);
-  std::string body = in.substr(hdrEnd + 4);
   size_t sp = head.find(' ');
   r.status = atoi(head.c_str() + sp + 1);
   bool chunked = false;
+  long long length = -1;
   size_t pos = head.find("\r\n");
   while (pos != std::string::npos && pos < head.size()) {
     size_t next = head.find("\r\n", pos + 2);
@@ -154,26 +153,18 @@ tcge::HttpResponse PosixTransport::send(const tcge::HttpRequest& req, uint32_t t
       std::string v = line.substr(colon + 1);
       while (!v.empty() && v[0] == ' ') v.erase(0, 1);
       if (k == "transfer-encoding" && lower(v).find("chunked") != std::string::npos) chunked = true;
+      if (k == "content-length") length = atoll(v.c_str());
       if (k == "retry-after" && (r.status == 429 || r.status == 503)) r.retryAfterSec = tcge::parseRetryAfter(v.c_str(), 5, 600);
     }
     pos = next;
   }
-  if (chunked) {
-    std::string d;
-    if (!dechunk(body, d)) {
-      r.status = -1;
-      r.error = "bad chunked body";
-      return r;
-    }
-    body.swap(d);
-  }
-  if (req.sink != nullptr && r.status == 200) {
-    // In small pieces, as they would come off a socket.
-    for (size_t p = 0; p < body.size(); p += 1460) {
-      if (!req.sink->write((const uint8_t*)body.data() + p, body.size() - p < 1460 ? body.size() - p : 1460)) break;
-    }
-    return r;
-  }
-  r.body = body;
+  // The connection was never asked to close, so the body's own end counts, as it
+  // does in the firmware's transport.
+  tcge::StringSink text(r.body, 64 * 1024);
+  tcge::BodyReader body(r.status, length, chunked, req.sink != nullptr && r.status == 200 ? *req.sink : text);
+  SocketSource src(fd, in.substr(hdrEnd + 4));
+  tcge::readBody(body, src, 15000);
+  if (!body.complete()) r.body.clear();
+  close(fd);
   return r;
 }

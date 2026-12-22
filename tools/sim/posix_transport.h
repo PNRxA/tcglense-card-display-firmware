@@ -1,5 +1,6 @@
 // tcge::Transport over plain POSIX sockets, for the host simulator. http://
-// only (a local or LAN server); one connection per request (Connection: close).
+// only (a local or LAN server); one connection per request, but kept alive
+// until the response has been read, so a body must be recognised by its framing.
 #pragma once
 #include <string>
 

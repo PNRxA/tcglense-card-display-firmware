@@ -27,4 +27,8 @@
 #define TCGE_CRASH_SLEEP_S 900
 #endif
 #define HTTP_CONNECT_TIMEOUT_MS 10000
+// For a whole response body, once its headers are in. Connecting, the TLS
+// handshake (30 s), a long poll's headers (40 s) and this must stay below the
+// watchdog's limit together.
+#define HTTP_BODY_TIMEOUT_MS 15000
 #define WATCHDOG_TIMEOUT_S 120

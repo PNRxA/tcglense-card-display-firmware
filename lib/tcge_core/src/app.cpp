@@ -126,10 +126,16 @@ void App::tick(uint64_t nowMs) {
     return;
   }
   if (!interactive_) return;
+  // The setup screen may have replaced a code that is still good: put it back.
+  // Not once the session is over and shouldSleep() has taken it down.
+  if (pairing_.active) {
+    if (nowMs - pairingSinceMs_ < cfg_.pairingAwakeMs) ensureScreen(Shown::Pairing);
+    return;
+  }
   // Say so when nothing works - but never over a card, and never over a code
   // that may still be approved.
   const bool noWifi = wifi_ == WifiState::Connecting && nowMs - wifiSinceMs_ >= cfg_.offlineAfterMs;
-  if ((noWifi || (failures_ >= 3 && serverDown_)) && shown_.kind != Shown::Card && !fetch_.active && !pairing_.active &&
+  if ((noWifi || (failures_ >= 3 && serverDown_)) && shown_.kind != Shown::Card && !fetch_.active &&
       nowMs < awakeUntil_) {
     ensureScreen(Shown::Offline);
   }
@@ -356,6 +362,13 @@ void App::handleState(const HttpResponse& r, uint64_t nowMs) {
   }
   retained_.checkSeconds = s.checkSeconds;
   if (!s.hasFrame) {
+    if (shown_.kind != Shown::Nothing && drawFailures_ >= 2) {
+      // Told what to show but unable to: a failure, so back off. (With no `have`
+      // to hold a poll open, asking again at once would get an answer at once.)
+      HttpResponse e = r;
+      e.error = "the display does not refresh";
+      return fail("draw", e, nowMs);
+    }
     ok();
     staleFrames_ = 0;
     stateOk_ = true;
@@ -367,7 +380,6 @@ void App::handleState(const HttpResponse& r, uint64_t nowMs) {
       }
       return;
     }
-    if (drawFailures_ >= 2) return;
     ack_ = Ack();
     drawWanted_ = true;
     drawFrame_ = false;

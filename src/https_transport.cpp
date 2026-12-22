@@ -1,8 +1,11 @@
 #include "https_transport.h"
 
+#include <esp_timer.h>
+
 #include "backoff.h"
 #include "board.h"
 #include "config.h"
+#include "http_body.h"
 #include "url.h"
 
 // Mozilla CA bundle, embedded by board_build.embed_files (scripts/gen_crt_bundle.py).
@@ -14,7 +17,24 @@ namespace tcge {
 namespace {
 // Every JSON answer is a few hundred bytes; anything bigger is not ours.
 constexpr size_t kMaxBody = 4 * 1024;
-const char* kCollect[] = {"Retry-After"};
+const char* kCollect[] = {"Retry-After", "Transfer-Encoding"};
+
+struct ClientSource : ByteSource {
+  explicit ClientSource(WiFiClient& client) : c(client) {}
+  int read(uint8_t* buf, size_t max) override {
+    int avail = c.available();
+    if (avail <= 0) {
+      if (c.connected()) return 0;
+      avail = c.available();  // the last bytes may have come with the close
+      if (avail <= 0) return -1;
+    }
+    const int n = c.read(buf, (size_t)avail < max ? (size_t)avail : max);
+    return n > 0 ? n : -1;
+  }
+  uint64_t nowMs() override { return (uint64_t)(esp_timer_get_time() / 1000); }
+  void idle() override { delay(2); }
+  WiFiClient& c;
+};
 }  // namespace
 
 void HttpsTransport::configure(const std::string& base, bool https) {
@@ -46,30 +66,6 @@ void HttpsTransport::disconnect() {
   plain_.stop();
 }
 
-// True when exactly `size` bytes went to the sink, i.e. the connection is
-// clean enough to reuse. Content-Length is part of the contract.
-bool HttpsTransport::stream(BodySink& sink, int size, uint32_t timeoutMs) {
-  if (size < 0) return false;
-  uint8_t buf[512];
-  uint32_t last = millis();
-  while (size > 0) {
-    const int avail = client().available();
-    if (avail <= 0) {
-      if (!client().connected() || millis() - last > timeoutMs) return false;
-      delay(2);
-      continue;
-    }
-    int want = avail < (int)sizeof(buf) ? avail : (int)sizeof(buf);
-    if (want > size) want = size;
-    const int n = client().read(buf, want);
-    if (n <= 0) return false;
-    if (!sink.write(buf, (size_t)n)) return false;
-    size -= n;
-    last = millis();
-  }
-  return true;
-}
-
 HttpResponse HttpsTransport::send(const HttpRequest& req, uint32_t timeoutMs) {
   HttpResponse r;
   if (base_.empty()) {
@@ -84,7 +80,7 @@ HttpResponse HttpsTransport::send(const HttpRequest& req, uint32_t timeoutMs) {
     r.error = "bad URL";
     return r;
   }
-  http_.collectHeaders(kCollect, 1);
+  http_.collectHeaders(kCollect, 2);
   http_.addHeader("Accept", req.sink ? "application/octet-stream" : "application/json");
   if (!req.bearer.empty()) http_.addHeader("Authorization", String(("Bearer " + req.bearer).c_str()));
   int code;
@@ -103,16 +99,22 @@ HttpResponse HttpsTransport::send(const HttpRequest& req, uint32_t timeoutMs) {
     return r;
   }
   if (code == 429 || (code == 503 && http_.hasHeader("Retry-After"))) r.retryAfterSec = parseRetryAfter(http_.header("Retry-After").c_str(), 5, 600);
-  int size = http_.getSize();
-  if (req.sink != nullptr && code == 200) {
-    // The receiver counts the bytes, so a short body needs no error here.
-    if (!stream(*req.sink, size, timeoutMs)) client().stop();
-  } else if (size < 0 || size <= (int)kMaxBody) {
-    String s = http_.getString();
-    if (s.length() <= kMaxBody) r.body = s.c_str();
-  } else {
-    client().stop();  // unread oversized body: drop the connection
+  // Never HTTPClient::getString(): it waits, with no time limit, for the server
+  // to close whenever there is no Content-Length - and a 204 has none.
+  // UNVERIFIED on hardware: this path against a real socket (the reading rules
+  // themselves are unit-tested, and shared with the simulator).
+  StringSink text(r.body, kMaxBody);
+  const bool toSink = req.sink != nullptr && code == 200;
+  BodyReader body(code, http_.getSize(), http_.header("Transfer-Encoding").equalsIgnoreCase("chunked"),
+                  toSink ? *req.sink : text);
+  ClientSource src(client());
+  const bool reusable = readBody(body, src, HTTP_BODY_TIMEOUT_MS);
+  // A cut-off JSON body is no body. The receiver of a sink counts for itself.
+  if (!body.complete()) {
+    log_w("%s %s: %d, body incomplete", req.method, req.path.c_str(), code);
+    r.body.clear();
   }
+  if (!reusable) client().stop();
   http_.end();
   log_d("%s %s -> %d (%u bytes)", req.method, req.path.c_str(), code, (unsigned)r.body.size());
   return r;
