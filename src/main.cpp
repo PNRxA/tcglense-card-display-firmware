@@ -43,6 +43,9 @@ struct EspRng : Rng {
 uint64_t nowMs() { return (uint64_t)(esp_timer_get_time() / 1000); }
 
 RTC_DATA_ATTR Retained g_retained;  // survives deep sleep, not a power cut
+// The wrong-model verdict so far. Every reset but a deep-sleep wake clears it, a
+// flash included, so an image never inherits another one's.
+RTC_DATA_ATTR BoardCheck g_board = BoardCheck::Unsure;
 
 NvsStorage g_storage;
 EspRng g_rng;
@@ -125,7 +128,14 @@ void setup() {
     delay(3000);  // a chance to read the log and to flash
     deepSleep(SleepPlan{TCGE_CRASH_SLEEP_S});
   }
-  if (cause == WakeCause::ColdBoot && !boardMatchesBuild()) {
+  // On every wake until it has passed: after a refusal the power button must
+  // not be a way around it. An unclear answer gets the benefit of the doubt, but
+  // doesn't undo a refusal.
+  if (g_board != BoardCheck::Match) {
+    const BoardCheck now = checkBoard();
+    if (now != BoardCheck::Unsure) g_board = now;
+  }
+  if (g_board == BoardCheck::Wrong) {
     // The wrong controller sequence on the wrong glass: don't find out.
     for (int i = 0; i < 60; i++) {
       log_e("this is not a %s: flash the build for your model", BOARD_MODEL);

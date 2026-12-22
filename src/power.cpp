@@ -52,19 +52,21 @@ void powerBegin() {
   if (f.gpioWarm >= 0) driveAndHold(f.gpioWarm, f.activeHigh ? LOW : HIGH);
 }
 
-bool boardMatchesBuild() {
+BoardCheck checkBoard() {
 #if defined(BOARD_C3)
   // X3 and X4 share the chip but not the panel. The probe looks for the X3's
-  // I2C parts; an inconclusive answer is given the benefit of the doubt.
+  // I2C parts. UNVERIFIED on hardware: that it tells them apart.
   const freeink::XteinkVerdict v = freeink::detectXteinkVerdict();
+  if (v == freeink::XteinkVerdict::Inconclusive) return BoardCheck::Unsure;
 #ifdef BOARD_IS_X3
-  return v != freeink::XteinkVerdict::X4Confirmed;
+  const auto mine = freeink::XteinkVerdict::X3Confirmed;
 #else
-  return v != freeink::XteinkVerdict::X3Confirmed;
+  const auto mine = freeink::XteinkVerdict::X4Confirmed;
 #endif
+  return v == mine ? BoardCheck::Match : BoardCheck::Wrong;
 #else
   // UNVERIFIED on hardware: nothing tells an X4 Pro from an X4 Classic here.
-  return true;
+  return BoardCheck::Match;
 #endif
 }
 

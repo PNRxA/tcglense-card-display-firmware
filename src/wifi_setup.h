@@ -21,6 +21,7 @@ class WifiSetup {
 
  private:
   void closePortal();
+  void blockRoutes();
   WiFiManager wm_;
   WiFiManagerParameter* server_ = nullptr;
   std::string apSsid_, apPassword_;

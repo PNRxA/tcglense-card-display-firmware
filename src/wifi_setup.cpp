@@ -19,17 +19,31 @@ void WifiSetup::begin(const std::string& apSsid, const std::string& apPassword, 
   wm_.setConfigPortalBlocking(false);
   wm_.setConnectTimeout(20);
   // Only Wi-Fi + info + exit. Never the OTA "update" page or "erase": the
-  // portal must not be a way to flash firmware or wipe the device.
+  // portal must not be a way to flash firmware or wipe the device. The menu only
+  // hides the links - WiFiManager serves those routes regardless - so
+  // blockRoutes() takes them over first.
   std::vector<const char*> menu = {"wifi", "info", "exit"};
   wm_.setMenu(menu);
   wm_.setShowInfoUpdate(false);
   wm_.setShowInfoErase(false);
+  wm_.setWebServerCallback([this]() { blockRoutes(); });
   wm_.setSaveParamsCallback([this]() {
     serverSubmitted_ = true;
     submittedMs_ = millis();
   });
   saved_ = wm_.getWiFiIsSaved();
   if (saved_) WiFi.begin();
+}
+
+// Called by WiFiManager on its new web server before it adds its own routes. The
+// server gives a request, uploads included, to the first handler that matches,
+// and these have no upload callback: a posted image is read and dropped.
+// UNVERIFIED on hardware: read in the pinned WiFiManager 2.0.17 and
+// arduino-esp32 sources; check it again when either is updated.
+void WifiSetup::blockRoutes() {
+  for (const char* route : {R_update, R_updatedone, R_erase}) {
+    wm_.server->on(route, HTTP_ANY, [this]() { wm_.server->send(403, "text/plain", "Not available"); });
+  }
 }
 
 void WifiSetup::openPortal() {
